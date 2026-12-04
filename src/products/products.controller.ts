@@ -15,10 +15,7 @@ import {
   UsePipes,
   ValidationPipe,
 } from '@nestjs/common';
-import {
-  FilesInterceptor,
-  FileFieldsInterceptor,
-} from '@nestjs/platform-express';
+import { FilesInterceptor } from '@nestjs/platform-express';
 import { ProductsService } from './products.service';
 import { S3Service } from '../s3/s3.service';
 import { CreateProductDto } from './dto/create-product.dto';
@@ -230,17 +227,12 @@ export class ProductsController {
 
   //this is by devanand joly
   @Patch(':id')
-  @UseInterceptors(
-    FileFieldsInterceptor([
-      { name: 'images', maxCount: 10 },
-      { name: 'image', maxCount: 10 },
-    ]),
-  )
+  @UseInterceptors(FilesInterceptor('images', 10))
   @ApiConsumes('multipart/form-data', 'application/json')
   @ApiOperation({
     summary: 'Update product by id (with optional image replacement and S3 cleanup)',
     description:
-      'Updates product details, variations, and product images. Uploading new images replaces all existing images by default (or only those listed in replaceImageIds/deleteImageIds), and deletes replaced/deleted images from Amazon S3 if their URL points to the configured S3 bucket. Set keepExistingImages=true to append instead.',
+      'Updates product details, variations, and product images. When new files are uploaded in `images`, all existing product images are removed (and deleted from Amazon S3 if their URL points to the configured S3 bucket) and replaced with the newly uploaded images.',
   })
   @ApiParam({ name: 'id', description: 'Product ID (UUID)' })
   @ApiBody({
@@ -250,12 +242,8 @@ export class ProductsController {
         images: {
           type: 'array',
           items: { type: 'string', format: 'binary' },
-          description: 'New product image file(s) to upload (max 10 files, 5MB each, 50MB total)',
-        },
-        image: {
-          type: 'array',
-          items: { type: 'string', format: 'binary' },
-          description: 'Alias field for uploading product image file(s)',
+          description:
+            'New product image file(s) to replace existing product images (max 10 files, 5MB each, 50MB total)',
         },
         name: { type: 'string', example: 'Classic Cotton Shirt' },
         subCategoryId: { type: 'string', description: 'SubCategory ID (UUID)' },
@@ -267,30 +255,6 @@ export class ProductsController {
         sizeChart: { type: 'string' },
         isActive: { type: 'boolean', example: true },
         isFeatured: { type: 'boolean', example: false },
-        replaceImageIds: {
-          type: 'array',
-          items: { type: 'string' },
-          description:
-            'Existing ProductImage ID(s) to replace with newly uploaded images (or JSON/comma-separated string in multipart/form-data).',
-        },
-        deleteImageIds: {
-          type: 'array',
-          items: { type: 'string' },
-          description:
-            'Existing ProductImage ID(s) to delete from DB and S3 (or JSON/comma-separated string in multipart/form-data).',
-        },
-        keepExistingImages: {
-          type: 'boolean',
-          example: false,
-          description:
-            'Set true to keep existing images and append newly uploaded images when replaceImageIds/deleteImageIds are not provided.',
-        },
-        altText: { type: 'string', example: 'Front view' },
-        isMain: {
-          type: 'boolean',
-          example: true,
-          description: 'Mark the first newly uploaded image as the main product image',
-        },
         variations: {
           type: 'array',
           description:
@@ -316,27 +280,18 @@ export class ProductsController {
   })
   @ApiOkResponse({ description: 'Product updated successfully' })
   @ApiBadRequestResponse({
-    description: 'Invalid payload, image file, variation ID, or product image ID',
+    description: 'Invalid payload, image file, or variation ID',
   })
   @ApiNotFoundResponse({ description: 'Product not found' })
   async updateProduct(
     @Param('id') id: string,
     @Body() dto: UpdateProductDto,
-    @UploadedFiles()
-    files?: {
-      images?: Express.Multer.File[];
-      image?: Express.Multer.File[];
-    },
+    @UploadedFiles() images?: Express.Multer.File[],
   ) {
-    const uploadedImages = [
-      ...(files?.images ?? []),
-      ...(files?.image ?? []),
-    ];
-
     return this.productsService.updateProduct(
       id,
       dto,
-      uploadedImages.length > 0 ? uploadedImages : undefined,
+      images && images.length > 0 ? images : undefined,
     );
   }
 

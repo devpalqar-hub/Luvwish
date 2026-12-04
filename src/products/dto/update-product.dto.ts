@@ -11,6 +11,7 @@ import { Transform, Type, plainToInstance } from 'class-transformer';
 import { BadRequestException } from '@nestjs/common';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { UpdateProductVariationDto } from './update-product-variation.dto';
+import { CreateProductImageDto } from './create-product.dto';
 
 const toOptionalNumber = ({ value }: { value: unknown }) => {
     if (value === undefined || value === null || value === '') return undefined;
@@ -24,32 +25,6 @@ const toOptionalBoolean = ({ value }: { value: unknown }) => {
     return value;
 };
 
-const toOptionalStringArray = ({ value }: { value: unknown }) => {
-    if (value === undefined || value === null || value === '') return undefined;
-    if (Array.isArray(value)) {
-        return value.map((item) => String(item).trim()).filter(Boolean);
-    }
-    if (typeof value === 'string') {
-        const trimmed = value.trim();
-        if (!trimmed) return undefined;
-        if (trimmed.startsWith('[')) {
-            try {
-                const parsed = JSON.parse(trimmed);
-                if (Array.isArray(parsed)) {
-                    return parsed.map((item) => String(item).trim()).filter(Boolean);
-                }
-            } catch {
-                throw new BadRequestException('Invalid JSON array format for image IDs');
-            }
-        }
-        return trimmed
-            .split(',')
-            .map((item) => item.trim())
-            .filter(Boolean);
-    }
-    return value;
-};
-
 export class UpdateProductDto {
     @ApiPropertyOptional({ description: 'Product name', example: 'Classic Cotton Shirt' })
     @IsOptional()
@@ -58,6 +33,7 @@ export class UpdateProductDto {
 
     @ApiPropertyOptional({ description: 'SubCategory ID (UUID)' })
     @IsOptional()
+    @Transform(({ value }) => (value === '' ? undefined : value))
     @IsString()
     subCategoryId?: string;
 
@@ -106,58 +82,36 @@ export class UpdateProductDto {
     @IsBoolean()
     isFeatured?: boolean;
 
-    /* Image update options (for multipart/form-data or JSON) */
     @ApiPropertyOptional({
         description:
-            'IDs of existing product images to replace with newly uploaded images (accepts array, JSON array string, or comma-separated string). Replaced images hosted in Amazon S3 are deleted from storage.',
-        type: [String],
-        example: ['image-uuid-1'],
+            'Product image files (multipart/form-data) or image objects ({ url, altText, isMain, sortOrder }). Replaces all existing product images.',
+        type: 'array',
+        items: { type: 'string', format: 'binary' },
     })
     @IsOptional()
-    @Transform(toOptionalStringArray)
+    @Transform(({ value }) => {
+        if (value === undefined || value === null || value === '') return undefined;
+        let parsed = value;
+        if (typeof value === 'string') {
+            const trimmed = value.trim();
+            if (!trimmed) return undefined;
+            try {
+                parsed = JSON.parse(trimmed);
+            } catch {
+                throw new BadRequestException('Invalid JSON format for images');
+            }
+        }
+        if (!Array.isArray(parsed)) return parsed;
+        const filtered = parsed.filter(
+            (item) => item !== undefined && item !== null && item !== '',
+        );
+        if (filtered.length === 0) return undefined;
+        return plainToInstance(CreateProductImageDto, filtered);
+    })
     @IsArray()
-    @IsString({ each: true })
-    replaceImageIds?: string[];
-
-    @ApiPropertyOptional({
-        description:
-            'IDs of existing product images to delete (accepts array, JSON array string, or comma-separated string). Deleted images hosted in Amazon S3 are removed from storage.',
-        type: [String],
-        example: ['image-uuid-2'],
-    })
-    @IsOptional()
-    @Transform(toOptionalStringArray)
-    @IsArray()
-    @IsString({ each: true })
-    deleteImageIds?: string[];
-
-    @ApiPropertyOptional({
-        description:
-            'When uploading new images without replaceImageIds/deleteImageIds, set true to keep existing images instead of replacing all of them (default: false).',
-        example: false,
-    })
-    @IsOptional()
-    @Transform(toOptionalBoolean)
-    @IsBoolean()
-    keepExistingImages?: boolean;
-
-    @ApiPropertyOptional({
-        description: 'Alt text applied to newly uploaded product images',
-        example: 'Front view of Classic Cotton Shirt',
-    })
-    @IsOptional()
-    @IsString()
-    altText?: string;
-
-    @ApiPropertyOptional({
-        description:
-            'Whether the first newly uploaded image should be set as the main product image',
-        example: true,
-    })
-    @IsOptional()
-    @Transform(toOptionalBoolean)
-    @IsBoolean()
-    isMain?: boolean;
+    @ValidateNested({ each: true })
+    @Type(() => CreateProductImageDto)
+    images?: CreateProductImageDto[];
 
     /* variations (JSON array or JSON string in multipart/form-data) */
     @ApiPropertyOptional({

@@ -7,7 +7,10 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { S3Service } from '../s3/s3.service';
-import { CreateProductDto } from './dto/create-product.dto';
+import {
+  CreateProductDto,
+  CreateProductImageDto,
+} from './dto/create-product.dto';
 import { PaginationDto } from 'src/pagination/dto/pagination.dto';
 import { PaginationResponseDto } from 'src/pagination/pagination-response.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
@@ -37,6 +40,49 @@ export class ProductsService {
     private readonly firebaseSender: FirebaseSender,
   ) { }
 
+  private async prepareProductImages(
+    imageFiles?: Express.Multer.File[],
+    providedImages?: CreateProductImageDto[],
+  ) {
+    const files = imageFiles ?? [];
+    if (files.length > 10) {
+      throw new BadRequestException('A maximum of 10 product images can be uploaded');
+    }
+
+    const totalSize = files.reduce((sum, file) => sum + file.size, 0);
+    if (totalSize > 50 * 1024 * 1024) {
+      throw new BadRequestException('Total product image size must not exceed 50MB');
+    }
+
+    let uploadedImages: {
+      url: string;
+      key: string;
+      altText: string;
+      isMain: boolean;
+      sortOrder: number;
+    }[] = [];
+
+    if (files.length > 0) {
+      const uploadResults = await this.s3Service.uploadMultipleFiles(
+        files,
+        'products',
+      );
+      uploadedImages = uploadResults.map((result, index) => ({
+        url: result.url,
+        key: result.key,
+        altText: `Product image ${index + 1}`,
+        isMain: index === 0, // First image is main
+        sortOrder: index,
+      }));
+    }
+
+    // Merge uploaded images with provided image URLs (if any)
+    const allImages = [...uploadedImages, ...(providedImages || [])];
+    const uploadedKeys = uploadedImages.map((img) => img.key);
+
+    return { allImages, uploadedKeys };
+  }
+
   // 🔹 Create product with file upload and product data
   async createWithUpload(
     createProductDto: CreateProductDto,
@@ -60,23 +106,7 @@ export class ProductsService {
     productData.discountedPrice = Number(productData.discountedPrice);
     productData.stockCount = Number(productData.stockCount);
 
-    // Upload images to S3 if files are provided
-    let uploadedImages = [];
-    if (imageFiles && imageFiles.length > 0) {
-      const uploadResults = await this.s3Service.uploadMultipleFiles(
-        imageFiles,
-        'products',
-      );
-      uploadedImages = uploadResults.map((result, index) => ({
-        url: result.url,
-        altText: `Product image ${index + 1}`,
-        isMain: index === 0, // First image is main
-        sortOrder: index,
-      }));
-    }
-
-    // Merge uploaded images with provided image URLs (if any)
-    const allImages = [...uploadedImages, ...(images || [])];
+    const { allImages } = await this.prepareProductImages(imageFiles, images);
 
     // Auto-generate SKUs for variations if not provided
     let processedVariations = variations;
@@ -501,122 +531,6 @@ export class ProductsService {
   }
 
 
-  private resolveImagesToDelete(
-    existingImages: {
-      id: string;
-      url: string;
-      altText: string | null;
-      isMain: boolean;
-      sortOrder: number;
-    }[],
-    dto: UpdateProductDto,
-    hasNewFiles: boolean,
-  ) {
-    const requestedIds = Array.from(
-      new Set([
-        ...(dto.replaceImageIds ?? []),
-        ...(dto.deleteImageIds ?? []),
-      ]),
-    );
-
-    if (requestedIds.length > 0) {
-      const existingById = new Map(existingImages.map((img) => [img.id, img]));
-      const missingIds = requestedIds.filter((id) => !existingById.has(id));
-      if (missingIds.length > 0) {
-        throw new BadRequestException(
-          `Invalid product image id(s): ${missingIds.join(', ')}`,
-        );
-      }
-
-      return {
-        imagesToDelete: requestedIds.map((id) => existingById.get(id)!),
-        isTargetedReplacement: true,
-      };
-    }
-
-    if (hasNewFiles && !dto.keepExistingImages) {
-      return {
-        imagesToDelete: existingImages,
-        isTargetedReplacement: false,
-      };
-    }
-
-    return {
-      imagesToDelete: [],
-      isTargetedReplacement: false,
-    };
-  }
-
-  private buildNewProductImagesData(
-    productId: string,
-    uploadedResults: { url: string }[],
-    existingImages: {
-      id: string;
-      altText: string | null;
-      isMain: boolean;
-      sortOrder: number;
-    }[],
-    imagesToDelete: {
-      id: string;
-      altText: string | null;
-      isMain: boolean;
-      sortOrder: number;
-    }[],
-    isTargetedReplacement: boolean,
-    dto: UpdateProductDto,
-  ) {
-    const deletedIds = new Set(imagesToDelete.map((img) => img.id));
-    const remainingImages = existingImages.filter((img) => !deletedIds.has(img.id));
-
-    if (
-      isTargetedReplacement &&
-      uploadedResults.length === imagesToDelete.length &&
-      imagesToDelete.length > 0
-    ) {
-      const shouldOverrideMain = dto.isMain === true;
-      const newImages = uploadedResults.map((result, index) => {
-        const replaced = imagesToDelete[index];
-        return {
-          productId,
-          url: result.url,
-          altText: dto.altText ?? replaced.altText ?? `Product image ${index + 1}`,
-          isMain:
-            dto.isMain !== undefined
-              ? index === 0 && dto.isMain
-              : replaced.isMain,
-          sortOrder: replaced.sortOrder,
-        };
-      });
-
-      return {
-        unsetExistingMain: shouldOverrideMain,
-        newImages,
-      };
-    }
-
-    const maxSortOrder = remainingImages.reduce(
-      (max, img) => Math.max(max, img.sortOrder),
-      -1,
-    );
-    const nextSortOrder = maxSortOrder + 1;
-    const remainingHasMain = remainingImages.some((img) => img.isMain);
-    const shouldMarkFirstAsMain =
-      dto.isMain !== undefined ? dto.isMain : !remainingHasMain;
-
-    const newImages = uploadedResults.map((result, index) => ({
-      productId,
-      url: result.url,
-      altText: dto.altText ?? `Product image ${index + 1}`,
-      isMain: index === 0 && shouldMarkFirstAsMain,
-      sortOrder: nextSortOrder + index,
-    }));
-
-    return {
-      unsetExistingMain: dto.isMain === true && remainingHasMain,
-      newImages,
-    };
-  }
-
   async updateProduct(
     productId: string,
     dto: UpdateProductDto,
@@ -633,26 +547,17 @@ export class ProductsService {
       throw new NotFoundException('Product not found');
     }
 
-    const files = imageFiles ?? [];
-    if (files.length > 10) {
-      throw new BadRequestException('A maximum of 10 product images can be uploaded');
-    }
-
-    const totalSize = files.reduce((sum, file) => sum + file.size, 0);
-    if (totalSize > 50 * 1024 * 1024) {
-      throw new BadRequestException('Total product image size must not exceed 50MB');
-    }
-
-    const { imagesToDelete, isTargetedReplacement } = this.resolveImagesToDelete(
-      product.images,
-      dto,
-      files.length > 0,
+    const { allImages, uploadedKeys } = await this.prepareProductImages(
+      imageFiles,
+      dto.images,
     );
-
-    const uploadedResults =
-      files.length > 0
-        ? await this.s3Service.uploadMultipleFiles(files, 'products')
-        : [];
+    const hasNewImages = allImages.length > 0;
+    const newImageUrls = new Set(allImages.map((img) => img.url));
+    const urlsToDeleteFromS3 = hasNewImages
+      ? product.images
+          .map((img) => img.url)
+          .filter((url) => !newImageUrls.has(url))
+      : [];
 
     try {
       await this.prisma.$transaction(async (tx) => {
@@ -717,52 +622,26 @@ export class ProductsService {
            IMAGES UPDATE
            ============================ */
 
-        if (imagesToDelete.length > 0) {
+        if (hasNewImages) {
           await tx.productImage.deleteMany({
-            where: {
-              productId,
-              id: { in: imagesToDelete.map((img) => img.id) },
-            },
+            where: { productId },
           });
-        }
-
-        if (uploadedResults.length > 0) {
-          const { unsetExistingMain, newImages } = this.buildNewProductImagesData(
-            productId,
-            uploadedResults,
-            product.images,
-            imagesToDelete,
-            isTargetedReplacement,
-            dto,
-          );
-
-          if (unsetExistingMain) {
-            await tx.productImage.updateMany({
-              where: { productId, isMain: true },
-              data: { isMain: false },
-            });
-          }
 
           await tx.productImage.createMany({
-            data: newImages,
+            data: allImages.map((img) => ({
+              productId,
+              url: img.url,
+              altText: img.altText,
+              isMain: img.isMain ?? false,
+              sortOrder: img.sortOrder ?? 0,
+            })),
           });
-        } else if (imagesToDelete.some((img) => img.isMain)) {
-          const firstRemaining = await tx.productImage.findFirst({
-            where: { productId },
-            orderBy: { sortOrder: 'asc' },
-          });
-          if (firstRemaining && !firstRemaining.isMain) {
-            await tx.productImage.update({
-              where: { id: firstRemaining.id },
-              data: { isMain: true },
-            });
-          }
         }
       });
     } catch (error) {
-      if (uploadedResults.length > 0) {
+      if (uploadedKeys.length > 0) {
         await this.s3Service
-          .deleteMultipleFiles(uploadedResults.map((res) => res.key))
+          .deleteMultipleFiles(uploadedKeys)
           .catch((cleanupErr) =>
             this.logger.warn(
               `Failed to rollback newly uploaded S3 files after DB error: ${cleanupErr.message}`,
@@ -772,9 +651,9 @@ export class ProductsService {
       throw error;
     }
 
-    if (imagesToDelete.length > 0) {
+    if (urlsToDeleteFromS3.length > 0) {
       await this.s3Service
-        .deleteMultipleFilesByUrls(imagesToDelete.map((img) => img.url))
+        .deleteMultipleFilesByUrls(urlsToDeleteFromS3)
         .catch((cleanupErr) =>
           this.logger.warn(
             `Failed to delete replaced S3 image(s) for product ${productId}: ${cleanupErr.message}`,
