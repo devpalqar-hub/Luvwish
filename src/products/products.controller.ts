@@ -15,7 +15,10 @@ import {
   UsePipes,
   ValidationPipe,
 } from '@nestjs/common';
-import { FilesInterceptor } from '@nestjs/platform-express';
+import {
+  AnyFilesInterceptor,
+  FilesInterceptor,
+} from '@nestjs/platform-express';
 import { ProductsService } from './products.service';
 import { S3Service } from '../s3/s3.service';
 import { CreateProductDto } from './dto/create-product.dto';
@@ -136,7 +139,11 @@ export class ProductsController {
   // 🔹 Get single product
   @UseGuards(OptionalJwtAuthGuard)
   @Get(':id')
-  @ApiOperation({ summary: 'Get product by id' })
+  @ApiOperation({
+    summary: 'Get product by id',
+    description:
+      'Returns product details including product images, variations (with variation images), reviews, wishlist, and cart flags.',
+  })
   @ApiParam({ name: 'id', description: 'Product id' })
   @ApiOkResponse({ description: 'Product returned successfully' })
   findOne(@Param('id') id: string, @Request() req) {
@@ -225,14 +232,54 @@ export class ProductsController {
   }
 
 
+  private partitionUploadedPatchFiles(files?: Express.Multer.File[]) {
+    const productImages: Express.Multer.File[] = [];
+    const flatVariationImages: Express.Multer.File[] = [];
+    const keyedVariationImages: Record<string, Express.Multer.File[]> = {};
+
+    for (const file of files ?? []) {
+      if (file.fieldname === 'images') {
+        productImages.push(file);
+        continue;
+      }
+
+      if (file.fieldname === 'variationImages') {
+        flatVariationImages.push(file);
+        continue;
+      }
+
+      const bracketMatch = file.fieldname.match(/^variationImages\[(.+)\]$/);
+      const underscoreMatch = file.fieldname.match(/^variationImages_(.+)$/);
+      const variationKey = (bracketMatch?.[1] ?? underscoreMatch?.[1])?.trim();
+
+      if (variationKey) {
+        (keyedVariationImages[variationKey] ??= []).push(file);
+        continue;
+      }
+
+      throw new BadRequestException(`Unexpected file field: ${file.fieldname}`);
+    }
+
+    const hasVariationFiles =
+      flatVariationImages.length > 0 ||
+      Object.keys(keyedVariationImages).length > 0;
+
+    return {
+      productImages: productImages.length > 0 ? productImages : undefined,
+      variationImages: hasVariationFiles
+        ? { flat: flatVariationImages, keyed: keyedVariationImages }
+        : undefined,
+    };
+  }
+
   //this is by devanand joly
   @Patch(':id')
-  @UseInterceptors(FilesInterceptor('images', 10))
+  @UseInterceptors(AnyFilesInterceptor())
   @ApiConsumes('multipart/form-data', 'application/json')
   @ApiOperation({
-    summary: 'Update product by id (with optional image replacement and S3 cleanup)',
+    summary: 'Update product by id (with optional product & variation image replacement)',
     description:
-      'Updates product details, variations, and product images. When new files are uploaded in `images`, all existing product images are removed (and deleted from Amazon S3 if their URL points to the configured S3 bucket) and replaced with the newly uploaded images.',
+      'Updates product details, variations, product images (`images`), and variation images (`variationImages`, `variationImages[<variationId>]`, `variationImages[<index>]`, or `variations[].images`). Newly provided images replace existing images and delete replaced objects from Amazon S3 if stored there.',
   })
   @ApiParam({ name: 'id', description: 'Product ID (UUID)' })
   @ApiBody({
@@ -244,6 +291,12 @@ export class ProductsController {
           items: { type: 'string', format: 'binary' },
           description:
             'New product image file(s) to replace existing product images (max 10 files, 5MB each, 50MB total)',
+        },
+        variationImages: {
+          type: 'array',
+          items: { type: 'string', format: 'binary' },
+          description:
+            'New variation image file(s). Applies to a single entry in `variations`, or distribute across multiple variations using `imageCount` on each variation, or use `variationImages[<variationId>]` / `variationImages[<index>]`.',
         },
         name: { type: 'string', example: 'Classic Cotton Shirt' },
         subCategoryId: { type: 'string', description: 'SubCategory ID (UUID)' },
@@ -271,6 +324,19 @@ export class ProductsController {
               isAvailable: { type: 'boolean', example: true },
               variationType: { type: 'string', example: 'size' },
               attributes: { type: 'object', example: { size: 'L', color: 'Red' } },
+              imageCount: {
+                type: 'integer',
+                example: 1,
+                description:
+                  'Number of files from `variationImages` assigned to this variation in order',
+              },
+              images: {
+                type: 'array',
+                description:
+                  'Variation image URL list (string[] stored on ProductVariation.images; merged after any uploaded files for this variation)',
+                items: { type: 'string' },
+                example: ['https://example.com/variation-1.png'],
+              },
             },
             required: ['id'],
           },
@@ -286,12 +352,16 @@ export class ProductsController {
   async updateProduct(
     @Param('id') id: string,
     @Body() dto: UpdateProductDto,
-    @UploadedFiles() images?: Express.Multer.File[],
+    @UploadedFiles() files?: Express.Multer.File[],
   ) {
+    const { productImages, variationImages } =
+      this.partitionUploadedPatchFiles(files);
+
     return this.productsService.updateProduct(
       id,
       dto,
-      images && images.length > 0 ? images : undefined,
+      productImages,
+      variationImages,
     );
   }
 

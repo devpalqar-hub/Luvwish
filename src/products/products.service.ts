@@ -43,6 +43,8 @@ export class ProductsService {
   private async prepareProductImages(
     imageFiles?: Express.Multer.File[],
     providedImages?: CreateProductImageDto[],
+    folder = 'products',
+    altPrefix = 'Product image',
   ) {
     const files = imageFiles ?? [];
     if (files.length > 10) {
@@ -65,12 +67,12 @@ export class ProductsService {
     if (files.length > 0) {
       const uploadResults = await this.s3Service.uploadMultipleFiles(
         files,
-        'products',
+        folder,
       );
       uploadedImages = uploadResults.map((result, index) => ({
         url: result.url,
         key: result.key,
-        altText: `Product image ${index + 1}`,
+        altText: `${altPrefix} ${index + 1}`,
         isMain: index === 0, // First image is main
         sortOrder: index,
       }));
@@ -81,6 +83,111 @@ export class ProductsService {
     const uploadedKeys = uploadedImages.map((img) => img.key);
 
     return { allImages, uploadedKeys };
+  }
+
+  private normalizeVariationImages<T extends { images?: unknown }>(
+    variations: T[],
+  ): (Omit<T, 'images'> & { images: string[] })[] {
+    return variations.map((variation) => ({
+      ...variation,
+      images: Array.isArray(variation.images)
+        ? (variation.images as string[])
+        : [],
+    }));
+  }
+
+  private resolveVariationImageInputs(
+    existingVariations: { id: string; images: unknown }[],
+    dto: UpdateProductDto,
+    variationImageFiles?: {
+      flat: Express.Multer.File[];
+      keyed: Record<string, Express.Multer.File[]>;
+    },
+  ) {
+    const existingById = new Map(existingVariations.map((v) => [v.id, v]));
+    const filesByVariationId = new Map<string, Express.Multer.File[]>();
+    const providedImagesByVariationId = new Map<string, string[]>();
+
+    const appendFiles = (variationId: string, files: Express.Multer.File[]) => {
+      if (!files.length) return;
+      const existing = filesByVariationId.get(variationId) ?? [];
+      filesByVariationId.set(variationId, [...existing, ...files]);
+    };
+
+    for (const v of dto.variations ?? []) {
+      if (!existingById.has(v.id)) {
+        throw new BadRequestException(`Invalid variation ${v.id}`);
+      }
+      if (v.images !== undefined) {
+        providedImagesByVariationId.set(v.id, v.images);
+      }
+    }
+
+    for (const [key, files] of Object.entries(variationImageFiles?.keyed ?? {})) {
+      if (/^\d+$/.test(key)) {
+        const target = dto.variations?.[Number(key)];
+        if (!target) {
+          throw new BadRequestException(
+            `Variation index ${key} does not match any entry in variations`,
+          );
+        }
+        appendFiles(target.id, files);
+      } else {
+        if (!existingById.has(key)) {
+          throw new BadRequestException(`Invalid variation ${key}`);
+        }
+        appendFiles(key, files);
+      }
+    }
+
+    const flatFiles = variationImageFiles?.flat ?? [];
+    if (flatFiles.length > 0) {
+      if (!dto.variations?.length) {
+        throw new BadRequestException(
+          'Provide variations (or use variationImages[<variationId>]) when uploading variation images',
+        );
+      }
+
+      const hasExplicitCounts = dto.variations.some(
+        (v) => v.imageCount !== undefined,
+      );
+
+      if (hasExplicitCounts) {
+        let cursor = 0;
+        for (const v of dto.variations) {
+          const count = v.imageCount ?? 0;
+          if (count > 0) {
+            appendFiles(v.id, flatFiles.slice(cursor, cursor + count));
+            cursor += count;
+          }
+        }
+        if (cursor !== flatFiles.length) {
+          throw new BadRequestException(
+            `Total variation imageCount (${cursor}) must match uploaded variationImages count (${flatFiles.length})`,
+          );
+        }
+      } else if (dto.variations.length === 1) {
+        appendFiles(dto.variations[0].id, flatFiles);
+      } else {
+        throw new BadRequestException(
+          'When updating multiple variations with variationImages, specify imageCount on each variation or use variationImages[<variationId>]',
+        );
+      }
+    }
+
+    const targetVariationIds = Array.from(
+      new Set([
+        ...filesByVariationId.keys(),
+        ...providedImagesByVariationId.keys(),
+      ]),
+    );
+
+    return {
+      existingById,
+      filesByVariationId,
+      providedImagesByVariationId,
+      targetVariationIds,
+    };
   }
 
   // 🔹 Create product with file upload and product data
@@ -226,6 +333,7 @@ export class ProductsService {
               isAvailable: variation.isAvailable ?? true,
                           variationType: (variation.variationType as any) ?? 'size',
                           attributes: variation.attributes ?? null,
+              images: variation.images ?? [],
             })),
           }
           : undefined,
@@ -524,6 +632,7 @@ export class ProductsService {
 
     return {
       ...product,
+      variations: this.normalizeVariationImages(product.variations),
       is_wishlisted,
       is_in_cart,
       reviewStats,
@@ -535,11 +644,16 @@ export class ProductsService {
     productId: string,
     dto: UpdateProductDto,
     imageFiles?: Express.Multer.File[],
+    variationImageFiles?: {
+      flat: Express.Multer.File[];
+      keyed: Record<string, Express.Multer.File[]>;
+    },
   ) {
     const product = await this.prisma.product.findUnique({
       where: { id: productId },
       include: {
         images: { orderBy: { sortOrder: 'asc' } },
+        variations: true,
       },
     });
 
@@ -547,19 +661,68 @@ export class ProductsService {
       throw new NotFoundException('Product not found');
     }
 
-    const { allImages, uploadedKeys } = await this.prepareProductImages(
-      imageFiles,
-      dto.images,
+    const {
+      existingById,
+      filesByVariationId,
+      providedImagesByVariationId,
+      targetVariationIds,
+    } = this.resolveVariationImageInputs(
+      product.variations,
+      dto,
+      variationImageFiles,
     );
-    const hasNewImages = allImages.length > 0;
-    const newImageUrls = new Set(allImages.map((img) => img.url));
-    const urlsToDeleteFromS3 = hasNewImages
-      ? product.images
-          .map((img) => img.url)
-          .filter((url) => !newImageUrls.has(url))
-      : [];
+
+    const allUploadedKeys: string[] = [];
+    const urlsToDeleteFromS3: string[] = [];
 
     try {
+      const productImagePlan = await this.prepareProductImages(
+        imageFiles,
+        dto.images,
+        'products',
+        'Product image',
+      );
+      allUploadedKeys.push(...productImagePlan.uploadedKeys);
+
+      const hasNewProductImages = productImagePlan.allImages.length > 0;
+      if (hasNewProductImages) {
+        const newProductUrls = new Set(
+          productImagePlan.allImages.map((img) => img.url),
+        );
+        urlsToDeleteFromS3.push(
+          ...product.images
+            .map((img) => img.url)
+            .filter((url) => !newProductUrls.has(url)),
+        );
+      }
+
+      const variationImagesMap = new Map<string, string[]>();
+
+      for (const variationId of targetVariationIds) {
+        const vFiles = filesByVariationId.get(variationId);
+        const vPlan = await this.prepareProductImages(
+          vFiles,
+          undefined,
+          'products/variations',
+          'Variation image',
+        );
+        allUploadedKeys.push(...vPlan.uploadedKeys);
+
+        const uploadedUrls = vPlan.allImages.map((img) => img.url);
+        const providedUrls = providedImagesByVariationId.get(variationId) ?? [];
+        const newVariationUrls = [...uploadedUrls, ...providedUrls];
+        variationImagesMap.set(variationId, newVariationUrls);
+
+        const existingVariation = existingById.get(variationId)!;
+        const oldVariationUrls = Array.isArray(existingVariation.images)
+          ? (existingVariation.images as string[])
+          : [];
+        const newVariationUrlSet = new Set(newVariationUrls);
+        urlsToDeleteFromS3.push(
+          ...oldVariationUrls.filter((url) => !newVariationUrlSet.has(url)),
+        );
+      }
+
       await this.prisma.$transaction(async (tx) => {
         const updateData: any = {};
 
@@ -592,20 +755,17 @@ export class ProductsService {
            VARIATIONS UPDATE
            ============================ */
 
+        const updatedVariationIds = new Set<string>();
         if (dto.variations?.length) {
           for (const v of dto.variations) {
-            const variation = await tx.productVariation.findUnique({
-              where: { id: v.id },
-            });
-
-            if (!variation || variation.productId !== productId) {
-              throw new BadRequestException(`Invalid variation ${v.id}`);
-            }
+            updatedVariationIds.add(v.id);
+            const resolvedImages = variationImagesMap.get(v.id);
 
             await tx.productVariation.update({
               where: { id: v.id },
               data: {
                 ...(v.variationName !== undefined && { variationName: v.variationName }),
+                ...(resolvedImages !== undefined && { images: resolvedImages }),
                 ...(v.sku !== undefined && { sku: v.sku }),
                 ...(v.actualPrice !== undefined && { actualPrice: v.actualPrice }),
                 ...(v.discountedPrice !== undefined && { discountedPrice: v.discountedPrice }),
@@ -618,17 +778,27 @@ export class ProductsService {
           }
         }
 
+        // Handle keyed variation image uploads for variations not included in dto.variations
+        for (const [variationId, newImages] of variationImagesMap.entries()) {
+          if (!updatedVariationIds.has(variationId)) {
+            await tx.productVariation.update({
+              where: { id: variationId },
+              data: { images: newImages },
+            });
+          }
+        }
+
         /* ============================
            IMAGES UPDATE
            ============================ */
 
-        if (hasNewImages) {
+        if (hasNewProductImages) {
           await tx.productImage.deleteMany({
             where: { productId },
           });
 
           await tx.productImage.createMany({
-            data: allImages.map((img) => ({
+            data: productImagePlan.allImages.map((img) => ({
               productId,
               url: img.url,
               altText: img.altText,
@@ -639,12 +809,12 @@ export class ProductsService {
         }
       });
     } catch (error) {
-      if (uploadedKeys.length > 0) {
+      if (allUploadedKeys.length > 0) {
         await this.s3Service
-          .deleteMultipleFiles(uploadedKeys)
+          .deleteMultipleFiles(allUploadedKeys)
           .catch((cleanupErr) =>
             this.logger.warn(
-              `Failed to rollback newly uploaded S3 files after DB error: ${cleanupErr.message}`,
+              `Failed to rollback newly uploaded S3 files after error: ${cleanupErr.message}`,
             ),
           );
       }
@@ -672,7 +842,12 @@ export class ProductsService {
 
     return {
       success: true,
-      data: fullProduct,
+      data: fullProduct
+        ? {
+            ...fullProduct,
+            variations: this.normalizeVariationImages(fullProduct.variations),
+          }
+        : fullProduct,
     };
   }
 
@@ -1056,6 +1231,10 @@ export class ProductsService {
           const stockCount = variation.stockCount;
           const varStockStatus = this.getStockStatus(stockCount, variation.isAvailable);
 
+          const variationImages = Array.isArray(variation.images)
+            ? (variation.images as string[])
+            : [];
+
           // Apply stock status filter
           if (stockStatus && varStockStatus !== stockStatus) {
             continue;
@@ -1066,6 +1245,7 @@ export class ProductsService {
             productName: `${product.name} - ${variation.variationName}`,
             firstImage,
             images,
+            variationImages,
             subCategory: product.subCategory?.name || null,
             stockPrice: Number(product.actualPrice),
             discountedPrice: Number(variation.discountedPrice),

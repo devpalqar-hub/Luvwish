@@ -6,6 +6,7 @@ import {
     ValidateNested,
     IsArray,
     IsInt,
+    Allow,
 } from 'class-validator';
 import { Transform, Type, plainToInstance } from 'class-transformer';
 import { BadRequestException } from '@nestjs/common';
@@ -112,6 +113,17 @@ export class UpdateProductDto {
     @ValidateNested({ each: true })
     @Type(() => CreateProductImageDto)
     images?: CreateProductImageDto[];
+
+    @ApiPropertyOptional({
+        description:
+            'Variation image file(s) uploaded via multipart/form-data. Applies to a single entry in `variations`, or distribute across multiple variations using `imageCount`, or use `variationImages[<variationId>]` / `variationImages[<index>]`.',
+        type: 'array',
+        items: { type: 'string', format: 'binary' },
+    })
+    @Allow()
+    @IsOptional()
+    @Transform(({ value }) => (value === '' ? undefined : value))
+    variationImages?: any;
 
     /* variations (JSON array or JSON string in multipart/form-data) */
     @ApiPropertyOptional({
