@@ -15,7 +15,10 @@ import {
   UsePipes,
   ValidationPipe,
 } from '@nestjs/common';
-import { FilesInterceptor } from '@nestjs/platform-express';
+import {
+  FilesInterceptor,
+  FileFieldsInterceptor,
+} from '@nestjs/platform-express';
 import { ProductsService } from './products.service';
 import { S3Service } from '../s3/s3.service';
 import { CreateProductDto } from './dto/create-product.dto';
@@ -225,20 +228,37 @@ export class ProductsController {
 
   //this is by devanand joly
   @Patch(':id')
-  @ApiOperation({ summary: 'Update product by id' })
+  @UseInterceptors(
+    FileFieldsInterceptor([
+      { name: 'images', maxCount: 10 },
+      { name: 'image', maxCount: 10 },
+    ]),
+  )
+  @ApiConsumes('application/json', 'multipart/form-data')
+  @ApiOperation({
+    summary: 'Update product by id (with optional image replacement and S3 cleanup)',
+  })
   @ApiParam({ name: 'id', description: 'Product id' })
   @ApiBody({ type: UpdateProductDto })
   @ApiOkResponse({ description: 'Product updated successfully' })
   async updateProduct(
     @Param('id') id: string,
     @Body() dto: UpdateProductDto,
+    @UploadedFiles()
+    files?: {
+      images?: Express.Multer.File[];
+      image?: Express.Multer.File[];
+    },
   ) {
-    // 🔍 DEBUG (will now be boolean)
-    console.log(typeof dto.isFeatured, dto.isFeatured);
-    console.log("hi adheena")
+    const uploadedImages = [
+      ...(files?.images ?? []),
+      ...(files?.image ?? []),
+    ];
+
     return this.productsService.updateProduct(
       id,
       dto,
+      uploadedImages.length > 0 ? uploadedImages : undefined,
     );
   }
 

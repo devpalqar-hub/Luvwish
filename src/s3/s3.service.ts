@@ -8,6 +8,7 @@ import {
   PutObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
 } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { ConfigService } from '@nestjs/config';
@@ -124,6 +125,135 @@ export class S3Service {
   async deleteMultipleFiles(keys: string[]): Promise<void> {
     const deletePromises = keys.map((key) => this.deleteFile(key));
     await Promise.all(deletePromises);
+  }
+
+  /**
+   * Extract the S3 object key from an Amazon S3 URL if it targets this bucket.
+   * Returns null for non-S3 URLs or URLs belonging to another bucket.
+   */
+  extractKeyFromUrl(url: string): string | null {
+    if (!url || typeof url !== 'string') {
+      return null;
+    }
+
+    const trimmed = url.trim();
+    if (!trimmed) {
+      return null;
+    }
+
+    if (trimmed.startsWith('s3://')) {
+      const withoutScheme = trimmed.slice('s3://'.length);
+      const slashIndex = withoutScheme.indexOf('/');
+      if (slashIndex === -1) return null;
+      const urlBucket = withoutScheme.slice(0, slashIndex);
+      const key = decodeURIComponent(withoutScheme.slice(slashIndex + 1));
+      if (this.bucket && urlBucket !== this.bucket) return null;
+      return key || null;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return null;
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+
+    const hostname = parsed.hostname.toLowerCase();
+    const pathname = decodeURIComponent(parsed.pathname).replace(/^\/+/, '');
+    if (!pathname) {
+      return null;
+    }
+
+    // Virtual-hosted style: <bucket>.s3.<region>.amazonaws.com/<key> or <bucket>.s3.amazonaws.com/<key>
+    const virtualHostMatch = hostname.match(
+      /^(.+)\.s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com$/,
+    );
+    if (virtualHostMatch) {
+      const urlBucket = virtualHostMatch[1];
+      if (this.bucket && urlBucket !== this.bucket) {
+        return null;
+      }
+      return pathname;
+    }
+
+    // Path style: s3.<region>.amazonaws.com/<bucket>/<key> or s3.amazonaws.com/<bucket>/<key>
+    const pathStyleMatch = hostname.match(
+      /^s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com$/,
+    );
+    if (pathStyleMatch) {
+      const slashIndex = pathname.indexOf('/');
+      if (slashIndex === -1) return null;
+      const urlBucket = pathname.slice(0, slashIndex);
+      const key = pathname.slice(slashIndex + 1);
+      if (this.bucket && urlBucket !== this.bucket) {
+        return null;
+      }
+      return key || null;
+    }
+
+    return null;
+  }
+
+  /**
+   * Check whether an object key exists in the configured S3 bucket.
+   * Returns true if HeadObject succeeds or returns 403 (e.g. DeleteObject-only IAM permissions),
+   * and false if the object does not exist (404 / NoSuchKey / NotFound).
+   */
+  async isObjectPresent(key: string): Promise<boolean> {
+    try {
+      await this.s3Client.send(
+        new HeadObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+        }),
+      );
+      return true;
+    } catch (error: any) {
+      const statusCode = error?.$metadata?.httpStatusCode;
+      if (
+        statusCode === 404 ||
+        error?.name === 'NotFound' ||
+        error?.name === 'NoSuchKey'
+      ) {
+        return false;
+      }
+      if (statusCode === 403 || error?.name === 'AccessDenied') {
+        return true;
+      }
+      throw new InternalServerErrorException(
+        `Failed to check S3 object presence: ${error.message}`,
+      );
+    }
+  }
+
+  /**
+   * Delete an image from S3 if the URL points to an existing object in this S3 bucket.
+   */
+  async deleteFileByUrl(url: string): Promise<boolean> {
+    const key = this.extractKeyFromUrl(url);
+    if (!key) {
+      return false;
+    }
+
+    const exists = await this.isObjectPresent(key);
+    if (!exists) {
+      return false;
+    }
+
+    await this.deleteFile(key);
+    return true;
+  }
+
+  /**
+   * Delete multiple images from S3 by URL, skipping non-S3 or non-existent objects.
+   */
+  async deleteMultipleFilesByUrls(urls: string[]): Promise<void> {
+    const uniqueUrls = Array.from(new Set(urls.filter(Boolean)));
+    await Promise.all(uniqueUrls.map((url) => this.deleteFileByUrl(url)));
   }
 
   /**

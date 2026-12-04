@@ -3,6 +3,7 @@ import {
   NotFoundException,
   ConflictException,
   BadRequestException,
+  Logger,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { S3Service } from '../s3/s3.service';
@@ -28,6 +29,8 @@ import { FirebaseSender } from 'src/firebase/firebase.sender';
 
 @Injectable()
 export class ProductsService {
+  private readonly logger = new Logger(ProductsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly s3Service: S3Service,
@@ -498,83 +501,293 @@ export class ProductsService {
   }
 
 
+  private resolveImagesToDelete(
+    existingImages: {
+      id: string;
+      url: string;
+      altText: string | null;
+      isMain: boolean;
+      sortOrder: number;
+    }[],
+    dto: UpdateProductDto,
+    hasNewFiles: boolean,
+  ) {
+    const requestedIds = Array.from(
+      new Set([
+        ...(dto.replaceImageIds ?? []),
+        ...(dto.deleteImageIds ?? []),
+      ]),
+    );
+
+    if (requestedIds.length > 0) {
+      const existingById = new Map(existingImages.map((img) => [img.id, img]));
+      const missingIds = requestedIds.filter((id) => !existingById.has(id));
+      if (missingIds.length > 0) {
+        throw new BadRequestException(
+          `Invalid product image id(s): ${missingIds.join(', ')}`,
+        );
+      }
+
+      return {
+        imagesToDelete: requestedIds.map((id) => existingById.get(id)!),
+        isTargetedReplacement: true,
+      };
+    }
+
+    if (hasNewFiles && !dto.keepExistingImages) {
+      return {
+        imagesToDelete: existingImages,
+        isTargetedReplacement: false,
+      };
+    }
+
+    return {
+      imagesToDelete: [],
+      isTargetedReplacement: false,
+    };
+  }
+
+  private buildNewProductImagesData(
+    productId: string,
+    uploadedResults: { url: string }[],
+    existingImages: {
+      id: string;
+      altText: string | null;
+      isMain: boolean;
+      sortOrder: number;
+    }[],
+    imagesToDelete: {
+      id: string;
+      altText: string | null;
+      isMain: boolean;
+      sortOrder: number;
+    }[],
+    isTargetedReplacement: boolean,
+    dto: UpdateProductDto,
+  ) {
+    const deletedIds = new Set(imagesToDelete.map((img) => img.id));
+    const remainingImages = existingImages.filter((img) => !deletedIds.has(img.id));
+
+    if (
+      isTargetedReplacement &&
+      uploadedResults.length === imagesToDelete.length &&
+      imagesToDelete.length > 0
+    ) {
+      const shouldOverrideMain = dto.isMain === true;
+      const newImages = uploadedResults.map((result, index) => {
+        const replaced = imagesToDelete[index];
+        return {
+          productId,
+          url: result.url,
+          altText: dto.altText ?? replaced.altText ?? `Product image ${index + 1}`,
+          isMain:
+            dto.isMain !== undefined
+              ? index === 0 && dto.isMain
+              : replaced.isMain,
+          sortOrder: replaced.sortOrder,
+        };
+      });
+
+      return {
+        unsetExistingMain: shouldOverrideMain,
+        newImages,
+      };
+    }
+
+    const maxSortOrder = remainingImages.reduce(
+      (max, img) => Math.max(max, img.sortOrder),
+      -1,
+    );
+    const nextSortOrder = maxSortOrder + 1;
+    const remainingHasMain = remainingImages.some((img) => img.isMain);
+    const shouldMarkFirstAsMain =
+      dto.isMain !== undefined ? dto.isMain : !remainingHasMain;
+
+    const newImages = uploadedResults.map((result, index) => ({
+      productId,
+      url: result.url,
+      altText: dto.altText ?? `Product image ${index + 1}`,
+      isMain: index === 0 && shouldMarkFirstAsMain,
+      sortOrder: nextSortOrder + index,
+    }));
+
+    return {
+      unsetExistingMain: dto.isMain === true && remainingHasMain,
+      newImages,
+    };
+  }
+
   async updateProduct(
     productId: string,
     dto: UpdateProductDto,
+    imageFiles?: Express.Multer.File[],
   ) {
     const product = await this.prisma.product.findUnique({
       where: { id: productId },
+      include: {
+        images: { orderBy: { sortOrder: 'asc' } },
+      },
     });
 
     if (!product) {
       throw new NotFoundException('Product not found');
     }
 
-    console.log('DTO BOOLS:', dto.isActive, dto.isFeatured);
+    const files = imageFiles ?? [];
+    if (files.length > 10) {
+      throw new BadRequestException('A maximum of 10 product images can be uploaded');
+    }
 
-    await this.prisma.$transaction(async (tx) => {
-      const updateData: any = {};
+    const totalSize = files.reduce((sum, file) => sum + file.size, 0);
+    if (totalSize > 50 * 1024 * 1024) {
+      throw new BadRequestException('Total product image size must not exceed 50MB');
+    }
 
-      if (dto.name !== undefined) updateData.name = dto.name;
-      if (dto.discountedPrice !== undefined) updateData.discountedPrice = dto.discountedPrice;
-      if (dto.actualPrice !== undefined) updateData.actualPrice = dto.actualPrice;
-      if (dto.stockCount !== undefined) updateData.stockCount = dto.stockCount;
-      if (dto.description !== undefined) updateData.description = dto.description;
-      if (dto.variationTitle !== undefined) updateData.variationTitle = dto.variationTitle;
-      if (dto.sizeChart !== undefined) updateData.sizeChart = dto.sizeChart;
+    const { imagesToDelete, isTargetedReplacement } = this.resolveImagesToDelete(
+      product.images,
+      dto,
+      files.length > 0,
+    );
 
-      // ✅ Correct boolean handling
-      if (dto.isActive !== undefined) updateData.isActive = dto.isActive;
-      if (dto.isFeatured !== undefined) updateData.isFeatured = dto.isFeatured;
+    const uploadedResults =
+      files.length > 0
+        ? await this.s3Service.uploadMultipleFiles(files, 'products')
+        : [];
 
-      if (dto.subCategoryId !== undefined) {
-        updateData.subCategory = {
-          connect: { id: dto.subCategoryId },
-        };
-      }
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const updateData: any = {};
 
-      await tx.product.update({
-        where: { id: productId },
-        data: updateData,
-      });
+        if (dto.name !== undefined) updateData.name = dto.name;
+        if (dto.discountedPrice !== undefined) updateData.discountedPrice = dto.discountedPrice;
+        if (dto.actualPrice !== undefined) updateData.actualPrice = dto.actualPrice;
+        if (dto.stockCount !== undefined) updateData.stockCount = dto.stockCount;
+        if (dto.description !== undefined) updateData.description = dto.description;
+        if (dto.variationTitle !== undefined) updateData.variationTitle = dto.variationTitle;
+        if (dto.sizeChart !== undefined) updateData.sizeChart = dto.sizeChart;
 
-      /* ============================
-         VARIATIONS UPDATE
-         ============================ */
+        // ✅ Correct boolean handling
+        if (dto.isActive !== undefined) updateData.isActive = dto.isActive;
+        if (dto.isFeatured !== undefined) updateData.isFeatured = dto.isFeatured;
 
-      if (dto.variations?.length) {
-        for (const v of dto.variations) {
-          const variation = await tx.productVariation.findUnique({
-            where: { id: v.id },
+        if (dto.subCategoryId !== undefined) {
+          updateData.subCategory = {
+            connect: { id: dto.subCategoryId },
+          };
+        }
+
+        if (Object.keys(updateData).length > 0) {
+          await tx.product.update({
+            where: { id: productId },
+            data: updateData,
           });
+        }
 
-          if (!variation || variation.productId !== productId) {
-            throw new BadRequestException(`Invalid variation ${v.id}`);
+        /* ============================
+           VARIATIONS UPDATE
+           ============================ */
+
+        if (dto.variations?.length) {
+          for (const v of dto.variations) {
+            const variation = await tx.productVariation.findUnique({
+              where: { id: v.id },
+            });
+
+            if (!variation || variation.productId !== productId) {
+              throw new BadRequestException(`Invalid variation ${v.id}`);
+            }
+
+            await tx.productVariation.update({
+              where: { id: v.id },
+              data: {
+                ...(v.variationName !== undefined && { variationName: v.variationName }),
+                ...(v.sku !== undefined && { sku: v.sku }),
+                ...(v.actualPrice !== undefined && { actualPrice: v.actualPrice }),
+                ...(v.discountedPrice !== undefined && { discountedPrice: v.discountedPrice }),
+                ...(v.stockCount !== undefined && { stockCount: v.stockCount }),
+                ...(v.isAvailable !== undefined && { isAvailable: v.isAvailable }),
+                ...(v.variationType !== undefined && { variationType: v.variationType as any }),
+                ...(v.attributes !== undefined && { attributes: v.attributes }),
+              },
+            });
           }
+        }
 
-          await tx.productVariation.update({
-            where: { id: v.id },
-            data: {
-              ...(v.variationName !== undefined && { variationName: v.variationName }),
-              ...(v.sku !== undefined && { sku: v.sku }),
-              ...(v.actualPrice !== undefined && { actualPrice: v.actualPrice }),
-              ...(v.discountedPrice !== undefined && { discountedPrice: v.discountedPrice }),
-              ...(v.stockCount !== undefined && { stockCount: v.stockCount }),
-              ...(v.isAvailable !== undefined && { isAvailable: v.isAvailable }),
-                          ...(v.variationType !== undefined && { variationType: v.variationType as any }),
-                          ...(v.attributes !== undefined && { attributes: v.attributes }),
+        /* ============================
+           IMAGES UPDATE
+           ============================ */
+
+        if (imagesToDelete.length > 0) {
+          await tx.productImage.deleteMany({
+            where: {
+              productId,
+              id: { in: imagesToDelete.map((img) => img.id) },
             },
           });
         }
+
+        if (uploadedResults.length > 0) {
+          const { unsetExistingMain, newImages } = this.buildNewProductImagesData(
+            productId,
+            uploadedResults,
+            product.images,
+            imagesToDelete,
+            isTargetedReplacement,
+            dto,
+          );
+
+          if (unsetExistingMain) {
+            await tx.productImage.updateMany({
+              where: { productId, isMain: true },
+              data: { isMain: false },
+            });
+          }
+
+          await tx.productImage.createMany({
+            data: newImages,
+          });
+        } else if (imagesToDelete.some((img) => img.isMain)) {
+          const firstRemaining = await tx.productImage.findFirst({
+            where: { productId },
+            orderBy: { sortOrder: 'asc' },
+          });
+          if (firstRemaining && !firstRemaining.isMain) {
+            await tx.productImage.update({
+              where: { id: firstRemaining.id },
+              data: { isMain: true },
+            });
+          }
+        }
+      });
+    } catch (error) {
+      if (uploadedResults.length > 0) {
+        await this.s3Service
+          .deleteMultipleFiles(uploadedResults.map((res) => res.key))
+          .catch((cleanupErr) =>
+            this.logger.warn(
+              `Failed to rollback newly uploaded S3 files after DB error: ${cleanupErr.message}`,
+            ),
+          );
       }
-    });
+      throw error;
+    }
+
+    if (imagesToDelete.length > 0) {
+      await this.s3Service
+        .deleteMultipleFilesByUrls(imagesToDelete.map((img) => img.url))
+        .catch((cleanupErr) =>
+          this.logger.warn(
+            `Failed to delete replaced S3 image(s) for product ${productId}: ${cleanupErr.message}`,
+          ),
+        );
+    }
 
     const fullProduct = await this.prisma.product.findUnique({
       where: { id: productId },
       include: {
         subCategory: { select: { id: true, name: true, slug: true } },
         variations: { orderBy: { createdAt: 'asc' } },
-        images: { orderBy: { sortOrder: 'asc' } }, // still fetched, just not updated
+        images: { orderBy: { sortOrder: 'asc' } },
       },
     });
 
