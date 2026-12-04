@@ -34,6 +34,7 @@ import { MyFatoorahService } from './razorpay/myfatoorah.service';
 import { HttpModule, HttpService } from '@nestjs/axios';
 import { DeliveryPartnersModule } from './delivery-partners/delivery-partners.module';
 import { ReturnsModule } from './returns/returns.module';
+import { SearchModule } from './search/search.module';
 
 @Module({
   imports: [
@@ -73,6 +74,7 @@ import { ReturnsModule } from './returns/returns.module';
     WhatsAppModule,
     DeliveryPartnersModule,
     ReturnsModule,
+    SearchModule,
   ],
   providers: [RazorpayService, MyFatoorahService],
   controllers: [RazorpayController],
