@@ -33,9 +33,11 @@ import { OptionalJwtAuthGuard } from 'src/common/guards/ optional-jwt-auth.guard
 import { AdminProductFilterDto } from './dto/admin-product-filter.dto';
 import { UpdateProductVariationDto } from './dto/update-product-variation.dto';
 import {
+  ApiBadRequestResponse,
   ApiBearerAuth,
   ApiBody,
   ApiConsumes,
+  ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
   ApiParam,
@@ -234,13 +236,89 @@ export class ProductsController {
       { name: 'image', maxCount: 10 },
     ]),
   )
-  @ApiConsumes('application/json', 'multipart/form-data')
+  @ApiConsumes('multipart/form-data', 'application/json')
   @ApiOperation({
     summary: 'Update product by id (with optional image replacement and S3 cleanup)',
+    description:
+      'Updates product details, variations, and product images. Uploading new images replaces all existing images by default (or only those listed in replaceImageIds/deleteImageIds), and deletes replaced/deleted images from Amazon S3 if their URL points to the configured S3 bucket. Set keepExistingImages=true to append instead.',
   })
-  @ApiParam({ name: 'id', description: 'Product id' })
-  @ApiBody({ type: UpdateProductDto })
+  @ApiParam({ name: 'id', description: 'Product ID (UUID)' })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        images: {
+          type: 'array',
+          items: { type: 'string', format: 'binary' },
+          description: 'New product image file(s) to upload (max 10 files, 5MB each, 50MB total)',
+        },
+        image: {
+          type: 'array',
+          items: { type: 'string', format: 'binary' },
+          description: 'Alias field for uploading product image file(s)',
+        },
+        name: { type: 'string', example: 'Classic Cotton Shirt' },
+        subCategoryId: { type: 'string', description: 'SubCategory ID (UUID)' },
+        discountedPrice: { type: 'number', example: 499 },
+        actualPrice: { type: 'number', example: 799 },
+        stockCount: { type: 'integer', example: 50 },
+        description: { type: 'string', example: 'Soft breathable cotton shirt' },
+        variationTitle: { type: 'string', example: 'Size' },
+        sizeChart: { type: 'string' },
+        isActive: { type: 'boolean', example: true },
+        isFeatured: { type: 'boolean', example: false },
+        replaceImageIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Existing ProductImage ID(s) to replace with newly uploaded images (or JSON/comma-separated string in multipart/form-data).',
+        },
+        deleteImageIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Existing ProductImage ID(s) to delete from DB and S3 (or JSON/comma-separated string in multipart/form-data).',
+        },
+        keepExistingImages: {
+          type: 'boolean',
+          example: false,
+          description:
+            'Set true to keep existing images and append newly uploaded images when replaceImageIds/deleteImageIds are not provided.',
+        },
+        altText: { type: 'string', example: 'Front view' },
+        isMain: {
+          type: 'boolean',
+          example: true,
+          description: 'Mark the first newly uploaded image as the main product image',
+        },
+        variations: {
+          type: 'array',
+          description:
+            'Product variations to update (JSON array, or JSON stringified array in multipart/form-data)',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              variationName: { type: 'string', example: 'Large - Red' },
+              sku: { type: 'string', example: 'TSHIRT-L-RED' },
+              actualPrice: { type: 'number', example: 699 },
+              discountedPrice: { type: 'number', example: 499 },
+              stockCount: { type: 'number', example: 20 },
+              isAvailable: { type: 'boolean', example: true },
+              variationType: { type: 'string', example: 'size' },
+              attributes: { type: 'object', example: { size: 'L', color: 'Red' } },
+            },
+            required: ['id'],
+          },
+        },
+      },
+    },
+  })
   @ApiOkResponse({ description: 'Product updated successfully' })
+  @ApiBadRequestResponse({
+    description: 'Invalid payload, image file, variation ID, or product image ID',
+  })
+  @ApiNotFoundResponse({ description: 'Product not found' })
   async updateProduct(
     @Param('id') id: string,
     @Body() dto: UpdateProductDto,
