@@ -802,6 +802,7 @@ export class OrdersService {
       failed_delivery: 'shipped',
       return_processing: 'return_processing',
       returned: 'cancelled',
+      cancelled: 'cancelled',
     };
 
     return statusMap[trackingStatus] || null;

@@ -145,6 +145,7 @@ export class TrackingService {
       failed_delivery: 'Delivery Failed',
       return_processing: 'Return Processing',
       returned: 'Returned',
+      cancelled: 'Cancelled',
     };
 
     // 📧📲 Notify customer ONLY if tracking status changed
@@ -206,6 +207,7 @@ export class TrackingService {
       failed_delivery: 'shipped',
       return_processing: 'return_processing',
       returned: 'returned',
+      cancelled: 'cancelled',
     };
 
     const orderStatus = statusMap[trackingStatus];
