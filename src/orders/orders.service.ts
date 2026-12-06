@@ -447,6 +447,7 @@ export class OrdersService {
       failed_delivery: 'Delivery Attempt Failed',
       return_processing: 'Return in Progress',
       returned: 'Returned',
+      cancelled: 'Cancelled',
     };
 
     const name = customerName ?? 'Customer';
@@ -495,6 +496,11 @@ export class OrdersService {
       case 'returned':
         title = '📦 Order Returned';
         body = `Your order #${orderNumber} has been returned successfully.`;
+        break;
+
+      case 'cancelled':
+        title = '❌ Order Cancelled';
+        body = `Your order #${orderNumber} has been cancelled.`;
         break;
     }
 
